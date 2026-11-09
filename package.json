@@ -1,18 +1,18 @@
 {
   "name": "logger",
-  "version": "0.0.12",
+  "version": "1.0.0",
   "description": "winston logger wrapper",
   "main": "logger.js",
   "directories": {
     "test": "tests"
   },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "loggly": "^1.1.0",
-    "rc": "0.5.0",
-    "winston": "0.7.3",
-    "winston-loggly": "^1.1.0",
-    "winston-mongodb": "^0.5.3",
-    "winston-sns": "^0.2.0"
+    "rc": "^1.2.8",
+    "winston": "^3.19.0",
+    "winston-daily-rotate-file": "^5.0.0"
   },
   "devDependencies": {},
   "scripts": {

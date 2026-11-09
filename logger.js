@@ -1,47 +1,96 @@
 (function() {
 	"use strict";
 
-	var winston = require('winston');
-	var os      = require('os');
-	var MongoDB = require('winston-mongodb').MongoDB;
-	var SNS     = require('winston-sns');
+	// v1.0.0: same interface and output as v0.0.x, rebuilt on winston 3.
+	// Kept: console, daily log files (default + "-raw"), profile(), stats().
+	// Removed: MongoDB, SNS and Loggly transports (unused, and the source of
+	// most of the old version's security advisories). A config that still
+	// enables them gets a one-time warning instead of a crash.
 
-// 	var Slack = require('winston-slack').Slack;
-	var http    = require('http');
-	var crypto  = require('crypto');
-    var loggly  = require('loggly');
-    var common = require('winston/lib/winston/common')
+	var winston         = require('winston');
+	var DailyRotateFile = require('winston-daily-rotate-file');
+	var os              = require('os');
+	var util            = require('util');
+	var http            = require('http');
 
+	var format = winston.format;
 
-
-	var levels  = {
-		default_logger: {
-			levels: {
-				raw      : 0,
-				debug    : 1,
-				info     : 2,
-				warn     : 3,
-				error    : 4,
-				critical : 5
-			},
-			colors: {
-				raw      : 'grey',
-				debug    : 'inverse',
-				info     : 'green',
-				warn     : 'magenta',
-				error    : 'red',
-				critical : 'redBG',
-			}
-		},
-		raw_logger: {
-			levels: {
-				raw : 0,
-			},
-			colors: {
-				raw : 'grey',
-			}
-		}
+	// winston 3 ranks levels the other way round (0 = most severe), so the
+	// numbers are reversed from v0.0.x; which messages pass a given level
+	// threshold is unchanged.
+	var LEVELS = {
+		critical : 0,
+		error    : 1,
+		warn     : 2,
+		info     : 3,
+		debug    : 4,
+		raw      : 5
 	};
+	var COLORS = {
+		critical : 'bgRed',
+		error    : 'red',
+		warn     : 'magenta',
+		info     : 'green',
+		debug    : 'inverse',
+		raw      : 'grey'
+	};
+	var RAW_LEVELS = { raw: 0 };
+	var UNSUPPORTED = ['mongodb', 'sns', 'loggly'];
+	var RESERVED_KEYS = { level: true, message: true, timestamp: true };
+
+	winston.addColors(COLORS);
+
+	// "appname=x, host=y, duration=1ms" — the meta suffix v0.0.x printed.
+	function serializeMeta(info) {
+		return Object.keys(info)
+			.filter(function(k) { return !RESERVED_KEYS[k]; })
+			.map(function(k) {
+				var v = info[k];
+				return k + '=' + (v !== null && typeof v === 'object' ? JSON.stringify(v) : v);
+			})
+			.join(', ');
+	}
+
+	// "2026-11-09T05:19:04.143Z - info: message appname=x, host=y"
+	var line = format.printf(function(info) {
+		var meta = serializeMeta(info);
+		return info.timestamp + ' - ' + info.level + ': ' + info.message + (meta ? ' ' + meta : '');
+	});
+
+	function textFormat(colorize) {
+		return colorize
+			? format.combine(format.timestamp(), format.colorize(), line)
+			: format.combine(format.timestamp(), line);
+	}
+
+	// v0.0.x file names: "<dirname>/<filename>.<YYYY-MM-DD>".
+	function dailyFile(fileConf, filename, level, json) {
+		return new DailyRotateFile({
+			dirname       : fileConf.dirname,
+			filename      : filename + '.%DATE%',
+			datePattern   : 'YYYY-MM-DD',
+			level         : level,
+			maxFiles      : fileConf.maxFiles,
+			maxSize       : fileConf.maxsize,
+			zippedArchive : false,
+			format        : json ? format.combine(format.timestamp(), format.json()) : textFormat(false)
+		});
+	}
+
+	// How v0.0.x rendered a first argument that is not a string, when it is
+	// the only argument: an Error prints its stack, anything else is inspected.
+	function renderLone(message) {
+		if (typeof message === 'string') {
+			return message;
+		}
+		if (message instanceof Error) {
+			return message.stack || String(message);
+		}
+		if (message !== null && typeof message === 'object') {
+			return util.inspect(message);
+		}
+		return String(message);
+	}
 
 	//encapsulate winston logging
 	var Logger = function() {
@@ -51,156 +100,69 @@
 		self.hostname = os.hostname();
 		self.appname  = (args.length > 0) ? args[0] : null;
 
-
-		self.default_logger = new (winston.Logger)({level: 'raw',
-								levels: levels.default_logger.levels,
-								colors: levels.default_logger.colors});
-		self.raw_logger     = new (winston.Logger)({level: 'raw',
-								levels: levels.raw_logger.levels,
-								colors: levels.raw_logger.colors});
-		self.sns_logger = new (winston.Logger)({level: 'raw',
-								levels: levels.default_logger.levels,
-								colors: levels.default_logger.colors});
-
 		//options
 		var conf = require('rc')('logger', {});
 		self.conf = conf;
 
-		self.default_logger.add(winston.transports.Console, {'timestamp':true, 'colorize': true, 'level':'raw'});
+		self.default_logger = winston.createLogger({
+			levels     : LEVELS,
+			level      : 'raw',
+			transports : [new winston.transports.Console({ level: 'raw', format: textFormat(true) })]
+		});
+		self.raw_logger = null;
 
-		if(typeof conf.file === 'object') {
-			conf.file.filename = (self.appname === null)? conf.file.filename : conf.file.filename +'-'+ self.appname.toLowerCase();
-			self.default_logger.add(winston.transports.DailyRotateFile, conf.file);
-			conf.file.filename += '-raw';
-			self.raw_logger.add(winston.transports.DailyRotateFile, conf.file);
+		if (typeof conf.file === 'object' && conf.file !== null) {
+			var base = (self.appname === null) ? conf.file.filename : conf.file.filename + '-' + self.appname.toLowerCase();
+			var json = conf.file.json === true;
+
+			self.default_logger.add(dailyFile(conf.file, base, conf.file.level || 'raw', json));
+
+			self.raw_logger = winston.createLogger({
+				levels     : RAW_LEVELS,
+				level      : 'raw',
+				transports : [dailyFile(conf.file, base + '-raw', 'raw', json)]
+			});
 		}
 
-		if(typeof conf.mongodb === 'object') {
-			self.default_logger.add(MongoDB, conf.mongodb);
+		var unsupported = UNSUPPORTED.filter(function(k) { return typeof conf[k] === 'object' && conf[k] !== null; });
+		if (unsupported.length > 0) {
+			self.default_logger.warn(
+				'logger v1 no longer supports these .loggerrc sections; they are ignored: ' + unsupported.join(', '),
+				{ appname: self.appname, host: self.hostname }
+			);
 		}
 
-		if(typeof conf.sns === 'object') {
-			self.sns_logger.add(SNS, conf.sns);
+		function meta() {
+			// read at call time: callers may change logger.appname after construction
+			return { appname: self.appname, host: self.hostname };
 		}
-
-		// if(typeof conf.slack === 'object') {
-		// 	self.default_logger.add(Slack, conf.slack);
-        //
-         //    // setup a custom formatter for slack
-         //    self.default_logger.transports.slack.customFormatter = function(level, msg, meta) {
-         //        var output = common.log({
-         //            level:       level,
-         //            message:     msg,
-         //            meta:        meta,
-         //            timestamp:   true,
-         //            prettyPrint: false,
-         //        });
-        //
-         //        return  {
-         //            text: output,
-         //            channel: this.channel,
-         //            username: this.username
-         //        };
-         //    };
-		// }
-
-        if(typeof conf.loggly === 'object') {
-            //console.log(conf.loggly);
-            self.loggly = loggly.createClient({
-                subdomain : conf.loggly.subdomain,
-                auth      : conf.loggly.auth || null,
-                json      : conf.loggly.json || false,
-                proxy     : conf.loggly.proxy || null,
-                token     : conf.loggly.inputToken,
-                //tags      : tags,
-                //isBulk    : conf.loggly.isBulk || false
-            });
-
-            self.logglylogs = [];
-        }
 
 		// winston supports string interpolation. We don't need that
 		// we just want to concat args
-
-		var sns_sent = {};
 		self.log = function(level, message) {
 
-			level    = level.toLowerCase();
-			var meta = {};
+			level    = String(level).toLowerCase();
 			var more = Array.prototype.slice.call(arguments, 2);
 
-			meta.appname = self.appname;
-			meta.host    = self.hostname;
-
-			if(more.length > 0) {
-				for(var i in more) {
+			if (more.length > 0) {
+				for (var i = 0; i < more.length; i++) {
 					message = message + " " + JSON.stringify(more[i]);
 				}
-
-			}
-
-			if(level === 'raw') {
-				self.raw_logger.raw(message, meta);
-				self.default_logger[level.toLowerCase()](message, meta);
 			} else {
-				self.default_logger[level.toLowerCase()](message, meta);
+				message = renderLone(message);
 			}
 
-			// if(level == 'error' || level == 'critical') {
-			// 	self.log('debug', level.toUpperCase() + ':' + new Error().stack);
-			// }
-
-			// sns logging
-			if(typeof conf.sns === 'object') {
-				if(levels.default_logger.levels[level] >= levels.default_logger.levels[conf.sns.level]) {
-
-					var hasher = crypto.createHash('md5');
-					var hash   = hasher.update(level + message).digest('hex');
-					var now    = Math.round(new Date().getTime() / 1000);
-
-					//log every t_since secs for identical messages
-					if(typeof sns_sent[hash] !== 'undefined') {
-						if(now - sns_sent[hash].t_since > conf.sns.interval) {
-							self.sns_logger[level.toLowerCase()](message, meta);
-							sns_sent[hash].t_since = now;
-						}
-					} else {
-						sns_sent[hash]         = {};
-						sns_sent[hash].t_since = now;
-						self.sns_logger[level.toLowerCase()](message, meta);
-					}
-				}
+			if (!Object.prototype.hasOwnProperty.call(LEVELS, level)) {
+				throw new TypeError('logger: unknown level "' + level + '"');
 			}
 
-            if(self.loggly) {
-                meta.message = message;
-                meta.level = level;
-                self.logglylogs.push(meta);
-            }
+			if (level === 'raw' && self.raw_logger) {
+				self.raw_logger.log('raw', message, meta());
+			}
+			self.default_logger.log(level, message, meta());
 		};
 
-        setInterval(function() {
-            if(self.logglylogs && self.logglylogs.length > 0) {
-                //console.log('draining loggly logs');
-                self.loggly.log(self.logglylogs.splice(0, self.logglylogs.length), function(err, res) {
-                    if(err) {
-                        //console.log(err);
-                    } else {
-                        //console.log('sent logs to loggly', res);
-                    }
-
-                });
-            }
-        }, 1000);
-
-		var methods = [
-			'raw',
-			'debug',
-			'info',
-			'warn',
-			'error',
-			'critical'
-		].forEach(function(e) {
+		Object.keys(LEVELS).forEach(function(e) {
 			self[e] = function() {
 				var args = [e];
 				args = args.concat(Array.prototype.slice.call(arguments));
@@ -208,17 +170,20 @@
 			};
 		});
 
+		// First call starts a timer, second call logs "<msg> ... duration=Nms" at info.
+		var timers = {};
 		self.profile = function(tag, msg) {
-			var meta     = {};
-			meta.appname = self.appname;
-			meta.host    = self.hostname;
-
-			if(typeof msg === 'undefined') {
+			if (typeof msg === 'undefined') {
 				msg = tag;
 			}
-			self.default_logger.profile(tag, msg, meta, function() {
-				//console.log(arguments);
-			});
+			if (Object.prototype.hasOwnProperty.call(timers, tag)) {
+				var m = meta();
+				m.duration = (Date.now() - timers[tag]) + 'ms';
+				delete timers[tag];
+				self.default_logger.log('info', msg, m);
+			} else {
+				timers[tag] = Date.now();
+			}
 		};
 
 		self.stats = function(obj) {
@@ -260,6 +225,11 @@
 			req.end();
 		};
 	};
+
+	// v0.0.x always ran a 1-second timer (for Loggly) whether or not Loggly was
+	// configured, which kept every process that created a Logger alive. Kept so
+	// no service starts exiting early after the upgrade.
+	setInterval(function() {}, 1000);
 
 	module.exports = Logger;
 })();
