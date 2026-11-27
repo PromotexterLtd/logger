@@ -160,6 +160,12 @@
 				self.raw_logger.log('raw', message, meta());
 			}
 			self.default_logger.log(level, message, meta());
+
+			// v0.0.x behaviour: follow every error/critical with a debug line
+			// holding the stack trace of where it was logged.
+			if (level === 'error' || level === 'critical') {
+				self.log('debug', level.toUpperCase() + ':' + new Error().stack);
+			}
 		};
 
 		Object.keys(LEVELS).forEach(function(e) {
